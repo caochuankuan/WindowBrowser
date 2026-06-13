@@ -4,7 +4,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -31,19 +34,77 @@ import com.compose.windowbrowser.ui.theme.WindowBrowserTheme
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 
+/**
+ * 同步点击管理器
+ * 通过 JS 注入捕获点击元素的 CSS 选择器路径，在其他 WebView 上触发相同元素的点击
+ */
+object SyncClickManager {
+    // 所有注册的 WebView
+    private val webViews = mutableListOf<WebView>()
+    // 同步模式开关
+    var syncEnabled = false
+    // 防止递归触发
+    private var isSyncing = false
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    fun register(webView: WebView) {
+        if (!webViews.contains(webView)) {
+            webViews.add(webView)
+        }
+    }
+
+    fun unregister(webView: WebView) {
+        webViews.remove(webView)
+    }
+
+    /**
+     * 某个 WebView 中的元素被点击，同步到其他 WebView
+     * elementInfo 是一个 JSON 字符串，包含 selector/tag/text/href/className
+     */
+    fun onElementClicked(sourceWebView: WebView, elementInfo: String) {
+        if (!syncEnabled || isSyncing) {
+            android.util.Log.d("[SYNC-DEBUG]", "跳过同步: syncEnabled=$syncEnabled, isSyncing=$isSyncing")
+            return
+        }
+        isSyncing = true
+        android.util.Log.d("[SYNC-DEBUG]", "开始同步点击到 ${webViews.size - 1} 个其他窗口")
+        handler.post {
+            webViews.forEach { targetWebView ->
+                if (targetWebView != sourceWebView) {
+                    // 将元素信息传递给目标页面的 JS，由 JS 用多策略匹配
+                    val escapedInfo = elementInfo.replace("\\", "\\\\").replace("`", "\\`")
+                    val js = SYNC_CLICK_TARGET_JS.replace("__INFO_PLACEHOLDER__", escapedInfo)
+                    android.util.Log.d("[SYNC-DEBUG]", "向目标WebView执行多策略匹配点击")
+                    targetWebView.evaluateJavascript(js, null)
+                }
+            }
+            handler.postDelayed({ isSyncing = false }, 500)
+        }
+    }
+}
+
+/**
+ * JS 接口，供 WebView 中的 JS 调用来通知点击事件
+ */
+class SyncJsInterface(private val webView: WebView) {
+    @JavascriptInterface
+    fun onElementClicked(elementInfo: String) {
+        android.util.Log.d("[SYNC-DEBUG]", "收到点击事件: $elementInfo, syncEnabled: ${SyncClickManager.syncEnabled}")
+        SyncClickManager.onElementClicked(webView, elementInfo)
+    }
+}
+
 class MultiWindowBrowserActivity : ComponentActivity() {
 
-    // 音量键双击检测
     private var lastVolumeUpTime = 0L
     private var lastVolumeDownTime = 0L
     private val doubleTapInterval = 500L
 
-    // 用于触发设置弹窗的状态
     private val showSettingsDialog = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 提示用户如何打开设置
         Toast.makeText(this, "双击音量+或音量-打开设置", Toast.LENGTH_LONG).show()
         setContent {
             WindowBrowserTheme {
@@ -80,16 +141,15 @@ class MultiWindowBrowserActivity : ComponentActivity() {
     }
 }
 
-// 数据模型：每个窗口的状态
 data class WindowState(
     val url: String = "",
     val title: String = "空白页"
 )
 
-// 持久化配置
 data class BrowserConfig(
     val isVerticalSplit: Boolean = true,
-    val rememberState: Boolean = true, // 是否记住状态，下次打开恢复
+    val rememberState: Boolean = true,
+    val syncMode: Boolean = false, // 同步模式
     val windows: List<WindowState> = List(2) { WindowState() }
 )
 
@@ -100,25 +160,27 @@ fun MultiWindowBrowserScreen(
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("multi_window_browser", Context.MODE_PRIVATE) }
 
-    // 加载持久化配置
     var config by remember { mutableStateOf(loadConfig(prefs)) }
 
-    // URL 输入弹窗状态
+    // 同步模式状态同步到 Manager
+    LaunchedEffect(config.syncMode) {
+        SyncClickManager.syncEnabled = config.syncMode
+    }
+
     var showUrlDialog by remember { mutableStateOf(false) }
     var editingWindowIndex by remember { mutableIntStateOf(-1) }
 
-    // 标题编辑弹窗状态
     var showTitleDialog by remember { mutableStateOf(false) }
     var editingTitleIndex by remember { mutableIntStateOf(-1) }
 
-    // 设置弹窗
     if (showSettingsDialog.value) {
         SettingsDialog(
             currentSplitCount = config.windows.size,
             isVerticalSplit = config.isVerticalSplit,
             rememberState = config.rememberState,
+            syncMode = config.syncMode,
             onDismiss = { showSettingsDialog.value = false },
-            onConfirm = { newCount, isVertical, remember ->
+            onConfirm = { newCount, isVertical, remember, sync ->
                 val newWindows = if (newCount > config.windows.size) {
                     config.windows + List(newCount - config.windows.size) { WindowState() }
                 } else {
@@ -127,6 +189,7 @@ fun MultiWindowBrowserScreen(
                 config = config.copy(
                     isVerticalSplit = isVertical,
                     rememberState = remember,
+                    syncMode = sync,
                     windows = newWindows
                 )
                 saveConfig(prefs, config)
@@ -135,7 +198,6 @@ fun MultiWindowBrowserScreen(
         )
     }
 
-    // URL 输入弹窗
     if (showUrlDialog && editingWindowIndex >= 0 && editingWindowIndex < config.windows.size) {
         UrlInputDialog(
             currentUrl = config.windows[editingWindowIndex].url,
@@ -150,7 +212,6 @@ fun MultiWindowBrowserScreen(
         )
     }
 
-    // 标题编辑弹窗
     if (showTitleDialog && editingTitleIndex >= 0 && editingTitleIndex < config.windows.size) {
         TitleInputDialog(
             currentTitle = config.windows[editingTitleIndex].title,
@@ -165,10 +226,8 @@ fun MultiWindowBrowserScreen(
         )
     }
 
-    // 主布局
     Box(modifier = Modifier.fillMaxSize()) {
         if (config.windows.isEmpty()) {
-            // 没有窗口时显示提示
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
@@ -176,7 +235,6 @@ fun MultiWindowBrowserScreen(
                 Text("双击音量键打开设置添加窗口", color = Color.Gray)
             }
         } else if (config.isVerticalSplit) {
-            // 竖着切分（左右排列）
             Row(modifier = Modifier.fillMaxSize()) {
                 config.windows.forEachIndexed { index, windowState ->
                     BrowserWindow(
@@ -184,6 +242,7 @@ fun MultiWindowBrowserScreen(
                             .weight(1f)
                             .fillMaxHeight(),
                         windowState = windowState,
+                        syncMode = config.syncMode,
                         onUrlClick = {
                             editingWindowIndex = index
                             showUrlDialog = true
@@ -193,7 +252,6 @@ fun MultiWindowBrowserScreen(
                             showTitleDialog = true
                         },
                         onClose = {
-                            // 动态移除该窗口
                             val updatedWindows = config.windows.toMutableList()
                             updatedWindows.removeAt(index)
                             config = config.copy(windows = updatedWindows)
@@ -206,7 +264,6 @@ fun MultiWindowBrowserScreen(
                             saveConfig(prefs, config)
                         }
                     )
-                    // 窗口间的分隔线
                     if (index < config.windows.size - 1) {
                         VerticalDivider(
                             modifier = Modifier.fillMaxHeight(),
@@ -217,7 +274,6 @@ fun MultiWindowBrowserScreen(
                 }
             }
         } else {
-            // 横着切分（上下排列）
             Column(modifier = Modifier.fillMaxSize()) {
                 config.windows.forEachIndexed { index, windowState ->
                     BrowserWindow(
@@ -225,6 +281,7 @@ fun MultiWindowBrowserScreen(
                             .weight(1f)
                             .fillMaxWidth(),
                         windowState = windowState,
+                        syncMode = config.syncMode,
                         onUrlClick = {
                             editingWindowIndex = index
                             showUrlDialog = true
@@ -234,7 +291,6 @@ fun MultiWindowBrowserScreen(
                             showTitleDialog = true
                         },
                         onClose = {
-                            // 动态移除该窗口
                             val updatedWindows = config.windows.toMutableList()
                             updatedWindows.removeAt(index)
                             config = config.copy(windows = updatedWindows)
@@ -247,7 +303,6 @@ fun MultiWindowBrowserScreen(
                             saveConfig(prefs, config)
                         }
                     )
-                    // 窗口间的分隔线
                     if (index < config.windows.size - 1) {
                         HorizontalDivider(
                             modifier = Modifier.fillMaxWidth(),
@@ -265,13 +320,14 @@ fun MultiWindowBrowserScreen(
 fun BrowserWindow(
     modifier: Modifier = Modifier,
     windowState: WindowState,
+    syncMode: Boolean,
     onUrlClick: () -> Unit,
     onTitleClick: () -> Unit,
     onClose: () -> Unit,
     onTitleChanged: (String) -> Unit
 ) {
     Column(modifier = modifier) {
-        // 顶部操作区域 - 紧凑高度
+        // 顶部操作区域
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -280,7 +336,6 @@ fun BrowserWindow(
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 左边：标题（点击可编辑）
             Text(
                 text = windowState.title,
                 color = Color.White,
@@ -292,7 +347,6 @@ fun BrowserWindow(
                     .clickable { onTitleClick() }
                     .padding(horizontal = 4.dp)
             )
-            // 输入 URL 按钮
             Text(
                 text = "网址",
                 color = Color.White,
@@ -301,7 +355,6 @@ fun BrowserWindow(
                     .clickable { onUrlClick() }
                     .padding(horizontal = 6.dp)
             )
-            // 右边：关闭按钮
             Text(
                 text = "✕",
                 color = Color.White,
@@ -312,15 +365,14 @@ fun BrowserWindow(
             )
         }
 
-        // WebView 区域
         if (windowState.url.isNotBlank()) {
             WebViewContent(
                 url = windowState.url,
+                syncMode = syncMode,
                 onTitleChanged = onTitleChanged,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            // 空白状态，点击输入 URL
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -338,14 +390,175 @@ fun BrowserWindow(
     }
 }
 
+// 注入到 WebView 的 JS 脚本：监听点击事件，收集元素多维度信息传给 Native
+private const val SYNC_CLICK_JS = """
+(function() {
+    if (window.__syncClickInstalled) return;
+    window.__syncClickInstalled = true;
+    
+    function getCssSelector(el) {
+        if (!el || el === document.documentElement) return 'html';
+        if (el === document.body) return 'body';
+        if (el.id) return '#' + el.id.replace(/([^\w-])/g, '\\${'$'}1');
+        
+        var path = [];
+        var current = el;
+        while (current && current !== document.body && current !== document.documentElement) {
+            var selector = current.tagName.toLowerCase();
+            if (current.id) {
+                path.unshift('#' + current.id.replace(/([^\w-])/g, '\\${'$'}1'));
+                break;
+            } else {
+                var parent = current.parentElement;
+                if (parent) {
+                    var siblings = [];
+                    for (var i = 0; i < parent.children.length; i++) {
+                        if (parent.children[i].tagName === current.tagName) {
+                            siblings.push(parent.children[i]);
+                        }
+                    }
+                    if (siblings.length > 1) {
+                        var index = siblings.indexOf(current) + 1;
+                        selector += ':nth-of-type(' + index + ')';
+                    }
+                }
+                path.unshift(selector);
+            }
+            current = current.parentElement;
+        }
+        if (path.length > 0 && path[0].charAt(0) === '#') {
+            return path.join(' > ');
+        }
+        return 'body > ' + path.join(' > ');
+    }
+    
+    document.addEventListener('click', function(e) {
+        try {
+            var el = e.target;
+            var selector = getCssSelector(el);
+            var tag = el.tagName.toLowerCase();
+            var text = (el.innerText || el.textContent || '').trim().substring(0, 100);
+            var href = el.getAttribute('href') || '';
+            var className = el.className || '';
+            var info = JSON.stringify({
+                selector: selector,
+                tag: tag,
+                text: text,
+                href: href,
+                className: typeof className === 'string' ? className : ''
+            });
+            console.log('[SYNC-DEBUG] 点击info:', info);
+            if (window.SyncBridge) {
+                window.SyncBridge.onElementClicked(info);
+            }
+        } catch(err) {
+            console.log('[SYNC-DEBUG] 出错:', err);
+        }
+    }, true);
+    
+    console.log('[SYNC-DEBUG] 同步点击脚本已注入');
+})();
+"""
+
+// 在目标 WebView 中多策略查找并点击元素
+private const val SYNC_CLICK_TARGET_JS = """
+(function() {
+    var info = __INFO_PLACEHOLDER__;
+    
+    // 策略1：CSS 选择器
+    try {
+        var el = document.querySelector(info.selector);
+        if (el) {
+            console.log('[SYNC-DEBUG] 策略1命中: selector');
+            el.click();
+            return;
+        }
+    } catch(e) {}
+    
+    // 策略2：href 匹配（链接元素）
+    if (info.href && info.tag === 'a') {
+        var links = document.querySelectorAll('a');
+        for (var i = 0; i < links.length; i++) {
+            if (links[i].getAttribute('href') === info.href) {
+                console.log('[SYNC-DEBUG] 策略2命中: href');
+                links[i].click();
+                return;
+            }
+        }
+    }
+    
+    // 策略3：tag + 文本精确匹配
+    if (info.text) {
+        var all = document.querySelectorAll(info.tag);
+        for (var i = 0; i < all.length; i++) {
+            var t = (all[i].innerText || all[i].textContent || '').trim();
+            if (t === info.text) {
+                console.log('[SYNC-DEBUG] 策略3命中: tag+text精确');
+                all[i].click();
+                return;
+            }
+        }
+    }
+    
+    // 策略4：tag + 文本包含匹配
+    if (info.text && info.text.length > 1) {
+        var all2 = document.querySelectorAll(info.tag);
+        for (var i = 0; i < all2.length; i++) {
+            var t = (all2[i].innerText || all2[i].textContent || '').trim();
+            if (t.length > 0 && t.length < 200 && t.indexOf(info.text) >= 0) {
+                console.log('[SYNC-DEBUG] 策略4命中: text包含');
+                all2[i].click();
+                return;
+            }
+        }
+    }
+    
+    // 策略5：className + tag
+    if (info.className) {
+        var classes = info.className.trim().split(/\s+/);
+        var sel = info.tag + '.' + classes.join('.');
+        try {
+            var found = document.querySelectorAll(sel);
+            if (found.length === 1) {
+                console.log('[SYNC-DEBUG] 策略5命中: className唯一');
+                found[0].click();
+                return;
+            }
+            // 如果有多个，结合文本再筛选
+            if (found.length > 1 && info.text) {
+                for (var i = 0; i < found.length; i++) {
+                    var t = (found[i].innerText || found[i].textContent || '').trim();
+                    if (t === info.text) {
+                        console.log('[SYNC-DEBUG] 策略5b命中: className+text');
+                        found[i].click();
+                        return;
+                    }
+                }
+            }
+        } catch(e) {}
+    }
+    
+    console.log('[SYNC-DEBUG] 所有策略均未命中');
+})();
+"""
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebViewContent(
     url: String,
+    syncMode: Boolean,
     onTitleChanged: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var currentLoadedUrl by remember { mutableStateOf("") }
+
+    // 保持 WebView 引用用于注册/注销
+    val webViewRef = remember { mutableStateOf<WebView?>(null) }
+
+    // 同步模式变化时注入或移除 JS
+    DisposableEffect(syncMode) {
+        onDispose { }
+    }
 
     AndroidView(
         factory = { context ->
@@ -357,12 +570,25 @@ fun WebViewContent(
                 settings.builtInZoomControls = true
                 settings.displayZoomControls = false
 
-                webViewClient = WebViewClient()
+                // 添加 JS 接口
+                addJavascriptInterface(SyncJsInterface(this), "SyncBridge")
+
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        // 页面加载完后注入同步点击脚本
+                        view?.evaluateJavascript(SYNC_CLICK_JS, null)
+                    }
+                }
                 webChromeClient = object : WebChromeClient() {
                     override fun onReceivedTitle(view: WebView?, title: String?) {
                         title?.let { onTitleChanged(it) }
                     }
                 }
+
+                // 注册到同步管理器
+                SyncClickManager.register(this)
+                webViewRef.value = this
             }
         },
         update = { webView ->
@@ -376,7 +602,11 @@ fun WebViewContent(
                 webView.loadUrl(loadUrl)
             }
         },
-        modifier = modifier
+        modifier = modifier,
+        onRelease = { webView ->
+            // 从同步管理器注销
+            SyncClickManager.unregister(webView)
+        }
     )
 }
 
@@ -385,12 +615,14 @@ fun SettingsDialog(
     currentSplitCount: Int,
     isVerticalSplit: Boolean,
     rememberState: Boolean,
+    syncMode: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (splitCount: Int, isVertical: Boolean, rememberState: Boolean) -> Unit
+    onConfirm: (splitCount: Int, isVertical: Boolean, rememberState: Boolean, syncMode: Boolean) -> Unit
 ) {
     var splitCount by remember { mutableIntStateOf(currentSplitCount) }
     var isVertical by remember { mutableStateOf(isVerticalSplit) }
     var remember by remember { mutableStateOf(rememberState) }
+    var sync by remember { mutableStateOf(syncMode) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -446,6 +678,18 @@ fun SettingsDialog(
                     }
                 }
 
+                // 同步模式开关
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("同步模式（点击同步到所有窗口）", fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = sync,
+                        onCheckedChange = { sync = it }
+                    )
+                }
+
                 // 记住状态开关
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -467,7 +711,7 @@ fun SettingsDialog(
                         Text("取消")
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    Button(onClick = { onConfirm(splitCount, isVertical, remember) }) {
+                    Button(onClick = { onConfirm(splitCount, isVertical, remember, sync) }) {
                         Text("确定")
                     }
                 }
@@ -575,11 +819,9 @@ fun TitleInputDialog(
     }
 }
 
-// 持久化工具方法
 private fun loadConfig(prefs: SharedPreferences): BrowserConfig {
     val rememberState = prefs.getBoolean("remember_state", true)
     if (!rememberState) {
-        // 不恢复状态，返回默认配置（但保留方向和记住状态的设置）
         val json = prefs.getString("browser_config", null)
         if (json != null) {
             try {
@@ -589,6 +831,7 @@ private fun loadConfig(prefs: SharedPreferences): BrowserConfig {
                 return BrowserConfig(
                     isVerticalSplit = saved.isVerticalSplit,
                     rememberState = false,
+                    syncMode = saved.syncMode,
                     windows = List(saved.windows.size) { WindowState() }
                 )
             } catch (_: Exception) {}
