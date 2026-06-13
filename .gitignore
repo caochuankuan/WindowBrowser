@@ -16,3 +16,4 @@ local.properties
 .idea/
 app/src/androidTest/
 app/src/test/
+app/release/
